@@ -1,0 +1,21 @@
+{
+  "function": "vector_add_pipeline",
+  "mode": "pipeline",
+  "runtime_n": 131072,
+  "tile_elems": 4096,
+  "serial_estimate_ns": 51712.000,
+  "estimated_ns": 30324.000,
+  "estimated_us": 30.324,
+  "bytes": 1572864.000,
+  "elements": 524288.000,
+  "resources_ns": {
+    "MTE2": 29184.000,
+    "MTE3": 14592.000,
+    "VECTOR": 7296.000,
+    "SYNC": 0.000,
+    "BRANCH": 0.000,
+    "LOOP": 640.000
+  },
+  "model": "pipeline-overlap-roofline-v0",
+  "warnings": []
+}

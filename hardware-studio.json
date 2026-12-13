@@ -1,0 +1,26 @@
+{
+  "dataBlocks": [
+    {"bytes": 1024, "cols": 16, "dtype": "float", "name": "A", "rows": 16},
+    {"bytes": 1024, "cols": 16, "dtype": "float", "name": "B", "rows": 16}
+  ],
+  "format": "AscendCHardwareStudio",
+  "hbm": {
+    "cellBytes": 1024, "cols": 4, "rows": 4,
+    "tiles": [["A","A","B","B"],["Add2","Add3","",""],["","","",""],["","","",""]]
+  },
+  "ops": [
+    {"dst":{"col":0,"grid":"UB","row":0},"id":"op1","src1":{"col":0,"grid":"HBM","row":0},"type":"MTE2"},
+    {"dst":{"col":1,"grid":"UB","row":0},"id":"op2","src1":{"col":1,"grid":"HBM","row":0},"type":"MTE2"},
+    {"dst":{"col":0,"grid":"UB","row":1},"id":"op3","src1":{"col":2,"grid":"HBM","row":0},"type":"MTE2"},
+    {"dst":{"col":1,"grid":"UB","row":1},"id":"op4","src1":{"col":3,"grid":"HBM","row":0},"type":"MTE2"},
+    {"dst":{"col":0,"grid":"UB","row":2},"id":"op5","src1":{"col":0,"grid":"UB","row":0},"src2":{"col":0,"grid":"UB","row":1},"type":"Add"},
+    {"dst":{"col":1,"grid":"UB","row":2},"id":"op6","src1":{"col":1,"grid":"UB","row":0},"src2":{"col":1,"grid":"UB","row":1},"type":"Add"},
+    {"dst":{"col":0,"grid":"HBM","row":1},"id":"op7","src1":{"col":0,"grid":"UB","row":2},"type":"MTE3"},
+    {"dst":{"col":1,"grid":"HBM","row":1},"id":"op8","src1":{"col":1,"grid":"UB","row":2},"type":"MTE3"}
+  ],
+  "ub": {
+    "cellBytes": 1024, "cols": 2, "rows": 4,
+    "tiles": [["A","A"],["B","B"],["Add2","Add3"],["",""]]
+  },
+  "version": 1
+}
