@@ -21,6 +21,20 @@ export interface DataBlock {
   bytes: number;
   rows: number;
   cols: number;
+  layout?: string;
+  shape?: string;
+}
+
+export interface MemorySegment {
+  name: string;
+  offset: number;
+  length: number;
+}
+
+export interface MemoryPlacement {
+  name: string;
+  startByte: number;
+  sizeBytes: number;
 }
 
 export interface GridState {
@@ -28,6 +42,8 @@ export interface GridState {
   cols: number;
   cellBytes: number;
   tiles: string[][];
+  placements?: MemoryPlacement[];
+  segments?: MemorySegment[][];
 }
 
 export interface DesignState {

@@ -1,6 +1,6 @@
 ﻿import "./style.css";
 import { api } from "./api";
-import type { CellRef, CodeAnalysisResponse, DesignState, GridName, GridState, HardwareOp, MlirExample, MlirResponse, Swimlane } from "./types";
+import type { CellRef, CodeAnalysisResponse, DesignState, GridName, GridState, HardwareOp, MemorySegment, MlirExample, MlirResponse, Swimlane } from "./types";
 
 type Tool = "select" | "place" | "mte2" | "mte3" | "add" | "muls";
 type Tab = "ops" | "log" | "code" | "analysis" | "mlir";
@@ -28,6 +28,12 @@ let analysisResult: CodeAnalysisResponse | null = null;
 let bottomHeight = 210;
 let swimZoom = 1.0;
 let designPath = "C:\\Users\\aQy\\Desktop\\hardware-studio.json";
+let tileFormName = "A";
+let tileFormDtype = "float";
+let tileFormElements = 1048576;
+let tileFormShape = "1,1,1,1";
+let tileFormLayout = "ND";
+let editingTileName = "";
 
 const now = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
 function log(text: string, error = false): void {
@@ -72,18 +78,98 @@ function toolLabel(): string {
     case "muls": return "Muls";
   }
 }
+function parseShape(shape?: string): number[] {
+  return (shape ?? "1,1,1,1").split(",").map((part) => Number(part.trim())).filter((n) => Number.isFinite(n) && n > 0);
+}
+
+function shapeProduct(shape: string): number {
+  const dims = parseShape(shape);
+  return dims.length ? dims.reduce((acc, n) => acc * n, 1) : 1;
+}
+
+function blockLabelAt(grid: GridState, row: number, col: number, tile: string): string {
+  const block = state?.dataBlocks.find((item) => item.name === tile);
+  if (!block) return esc(tile);
+  const shape = parseShape(block.shape);
+  if (!shape.length) return esc(tile);
+  let startCol = col;
+  while (startCol > 0 && grid.tiles[row]?.[startCol - 1] === tile) startCol -= 1;
+  const cellIndex = Math.max(0, col - startCol);
+  const dtypeBytes = block.dtype === "float" ? 4 : block.dtype === "half" ? 2 : block.dtype === "bf16" ? 2 : 1;
+  const elemIndex = Math.floor((cellIndex * grid.cellBytes) / dtypeBytes);
+  const coords: number[] = [];
+  let rem = elemIndex;
+  for (let i = shape.length - 1; i >= 0; --i) {
+    const dim = Math.max(1, shape[i]);
+    coords[i] = rem % dim;
+    rem = Math.floor(rem / dim);
+  }
+  return `${esc(tile)}[${coords.map((n) => n + 1).join(",")}]`;
+}
+
+const CELL_WIDTH = 64;
+const WINDOW_CELLS = 80;
+const memoryScroll: Record<GridName, number> = { HBM: 0, UB: 0 };
+
+function renderCellHtml(gridName: GridName, grid: GridState, r: number, c: number): string {
+  const tile = cellTile(gridName, r, c);
+  const isSelected = selected?.grid === gridName && selected.row === r && selected.col === c;
+  const segments: MemorySegment[] = grid.segments?.[c] ?? [];
+  let inner = "";
+  if (segments.length) {
+    const parts: string[] = [];
+    let used = 0;
+    for (const seg of segments) {
+      const pct = (seg.length / grid.cellBytes) * 100;
+      used += seg.length;
+      parts.push(`<span class="cell-seg" style="width:${pct.toFixed(2)}%">${blockLabelAt(grid, r, c, seg.name)}</span>`);
+    }
+    const restPct = ((grid.cellBytes - used) / grid.cellBytes) * 100;
+    if (restPct > 0.1) parts.push(`<span class="cell-seg empty-seg" style="width:${restPct.toFixed(2)}%"></span>`);
+    inner = `<span class="cell-segments">${parts.join("")}</span>`;
+  } else {
+    inner = `<span class="tile">${tile ? blockLabelAt(grid, r, c, tile) : ""}</span>`;
+  }
+  return `<div class="${cellClass(gridName, r, c)} ${isSelected ? "selected" : ""}" style="${cellStyle(gridName, r, c)}" data-cell="${gridName}:${r}:${c}">
+    <span class="address">${address(grid, r, c)}</span>
+    ${inner}
+  </div>`;
+}
+
+function renderCellsHtml(gridName: GridName, grid: GridState, r: number, start: number, end: number): string {
+  let out = "";
+  for (let c = start; c < end; ++c) out += renderCellHtml(gridName, grid, r, c);
+  return out;
+}
+
+function renderMemoryWindow(gridName: GridName): void {
+  if (!state) return;
+  const scroll = document.querySelector<HTMLElement>(`.memory-scroll[data-grid="${gridName}"]`);
+  const win = scroll?.querySelector<HTMLElement>(".memory-window");
+  const grid = gridName === "HBM" ? state.hbm : state.ub;
+  if (!scroll || !win || !grid || grid.rows !== 1) return;
+  const start = Math.max(0, Math.floor(scroll.scrollLeft / CELL_WIDTH) - 2);
+  const end = Math.min(grid.cols, start + WINDOW_CELLS);
+  win.style.left = `${start * CELL_WIDTH}px`;
+  win.innerHTML = renderCellsHtml(gridName, grid, 0, start, end);
+}
+
 function gridPanel(title: string, gridName: GridName, grid: GridState): string {
   const header = `<div class="panel-head"><span>${title}</span><span class="muted">${grid.rows}×${grid.cols} · ${grid.cellBytes / 1024}KB/cell</span></div>`;
+  if (grid.rows === 1) {
+    const start = Math.max(0, Math.floor(memoryScroll[gridName] / CELL_WIDTH) - 2);
+    const end = Math.min(grid.cols, start + WINDOW_CELLS);
+    return `<section class="memory-panel" data-grid="${gridName}">${header}
+      <div class="memory-scroll" data-grid="${gridName}">
+        <div class="memory-track" style="width:${grid.cols * CELL_WIDTH}px">
+          <div class="memory-window" style="left:${start * CELL_WIDTH}px">${renderCellsHtml(gridName, grid, 0, start, end)}</div>
+        </div>
+      </div>
+    </section>`;
+  }
   const columns = Array.from({ length: grid.cols }, (_, c) => `<th>c${c}</th>`).join("");
   const rows = grid.tiles.map((row, r) => {
-    const cells = row.map((_tile, c) => {
-      const tile = cellTile(gridName, r, c);
-      const isSelected = selected?.grid === gridName && selected.row === r && selected.col === c;
-      return `<td class="${cellClass(gridName, r, c)} ${isSelected ? "selected" : ""}" style="${cellStyle(gridName, r, c)}" data-cell="${gridName}:${r}:${c}">
-        <span class="address">${address(grid, r, c)}</span>
-        <span class="tile">${tile ? esc(tile) : ""}</span>
-      </td>`;
-    }).join("");
+    const cells = row.map((_tile, c) => renderCellHtml(gridName, grid, r, c)).join("");
     return `<tr><th class="row-head">r${r}</th>${cells}</tr>`;
   }).join("");
   return `<section class="memory-panel">${header}<table class="memory-grid"><thead><tr><th></th>${columns}</tr></thead><tbody>${rows}</tbody></table></section>`;
@@ -269,8 +355,17 @@ function render(): void {
     <main class="workspace">
       <aside class="palette">
         <div class="side-title">数据块</div>
-        <button class="tool" data-tool="newtile">＋ 新建数据块</button>
-        ${dataBlocks.map((block) => `<button class="tool ${tool === "place" && pendingTile === block.name ? "active" : ""}" data-tile="${esc(block.name)}"><b>${esc(block.name)}</b><span>${block.rows}×${block.cols} ${esc(block.dtype)} · ${Math.round(block.bytes / 1024)}KB</span></button>`).join("")}
+        <div class="tile-form">
+          <input id="tileNameInput" class="tile-input" value="${esc(tileFormName)}" placeholder="名称" />
+          <select id="tileDtypeInput">${["float","half","bf16","int8"].map((d) => `<option value="${d}" ${tileFormDtype === d ? "selected" : ""}>${d}</option>`).join("")}</select>
+          <input id="tileShapeInput" class="tile-input" value="${esc(tileFormShape)}" placeholder="shape，如 1,1,1,1" />
+          <select id="tileLayoutInput">${["ND","NHWC","NCHW","5HD","FRACTAL_Z"].map((l) => `<option value="${l}" ${tileFormLayout === l ? "selected" : ""}>${l}</option>`).join("")}</select>
+          <div class="tile-form-actions">
+            <button data-command="create-tile">新建数据块</button>
+            <button data-command="update-tile" ${editingTileName ? "" : "disabled"}>更新${editingTileName ? ` ${esc(editingTileName)}` : ""}</button>
+          </div>
+        </div>
+        ${dataBlocks.map((block) => `<div class="tile-row"><button class="tool tile-main ${tool === "place" && pendingTile === block.name ? "active" : ""}" data-tile="${esc(block.name)}"><b>${esc(block.name)}</b><span>${esc(block.layout ?? "ND")} · ${esc(block.dtype)} · ${Math.round(block.bytes / 1024)}KB</span></button><button class="mini" data-tile-edit="${esc(block.name)}">编辑</button><button class="mini danger" data-tile-delete="${esc(block.name)}">删除</button></div>`).join("")}
         <div class="side-title">搬运</div>
         <button class="tool ${tool === "mte2" ? "active" : ""}" data-tool="mte2"><b>MTE2</b><span>HBM → UB</span></button>
         <button class="tool ${tool === "mte3" ? "active" : ""}" data-tool="mte3"><b>MTE3</b><span>UB → HBM</span></button>
@@ -281,7 +376,7 @@ function render(): void {
         <button class="tool ${tool === "select" ? "active" : ""}" data-tool="select">选择 / 检查</button>
       </aside>
       <section class="memory-area">
-        <div class="memory-top"><h2>硬件内存</h2><span class="muted">点击格子放置或建立路径</span></div>
+        <div class="memory-top"><h2>硬件内存</h2><span class="muted">点击格子放置或建立路径</span><label class="cell-bytes">格子单位 <input id="cellBytesInput" type="number" value="${state.hbm.cellBytes}" min="32" step="32" /></label><button data-command="set-cell-bytes">应用单位</button><label class="cell-bytes">HBM格数 <input id="hbmColsInput" type="number" value="${state.hbm.cols}" min="1" /></label><label class="cell-bytes">UB格数 <input id="ubColsInput" type="number" value="${state.ub.cols}" min="1" /></label><button data-command="apply-grid-size">应用格数</button></div>
         <div class="memory-grids">
           ${gridPanel("HBM", "HBM", state.hbm)}
           ${gridPanel("UB", "UB", state.ub)}
@@ -310,29 +405,26 @@ function render(): void {
   </div>
   <input id="fileInput" type="file" accept=".json,application/json" hidden />
   `;
+  for (const gridName of ["HBM", "UB"] as GridName[]) {
+    const scroll = document.querySelector<HTMLElement>(`.memory-scroll[data-grid="${gridName}"]`);
+    if (scroll) scroll.scrollLeft = memoryScroll[gridName];
+  }
 }
 async function act(payload: Record<string, unknown>): Promise<void> {
   const response = await api.action(payload);
   state = response;
-  if (response.ok === false) log(response.error || "操作失败", true);
+  if (response.ok === false) {
+    const message = response.error || "操作失败";
+    log(message, true);
+    window.alert(message);
+  }
   pending = [];
   render();
 }
 
 async function handleTool(toolName: string): Promise<void> {
   if (toolName === "newtile") {
-    const name = window.prompt("数据块名称", "A")?.trim();
-    if (!name) return;
-    const response = await api.action({ action: "create_tile", name, dtype: "float", bytes: 1024, rows: 16, cols: 16 });
-    state = response;
-    if (response.ok === false) {
-      log(response.error || "新建数据块失败", true);
-      render();
-      return;
-    }
     tool = "place";
-    pendingTile = name;
-    log(`新建数据块 ${name}`);
   } else if (toolName === "mte2") tool = "mte2";
   else if (toolName === "mte3") tool = "mte3";
   else if (toolName === "add") tool = "add";
@@ -452,6 +544,98 @@ async function handleCommand(command: string): Promise<void> {
       tab = "analysis";
       render();
     }
+    return;
+  }
+
+  if (command === "apply-grid-size") {
+    const hbmInput = document.querySelector<HTMLInputElement>("#hbmColsInput");
+    const ubInput = document.querySelector<HTMLInputElement>("#ubColsInput");
+    const hbmCols = Number(hbmInput?.value) || 0;
+    const ubCols = Number(ubInput?.value) || 0;
+    try {
+      if (hbmCols > 0) {
+        state = await api.action({ action: "resize_grid", grid: "HBM", cols: hbmCols });
+        if (state.ok === false) window.alert(state.error || "调整 HBM 格数失败");
+      }
+      if (ubCols > 0) {
+        state = await api.action({ action: "resize_grid", grid: "UB", cols: ubCols });
+        if (state.ok === false) window.alert(state.error || "调整 UB 格数失败");
+      }
+    } catch (error) {
+      log(String(error), true);
+    }
+    render();
+    return;
+  }
+
+  if (command === "set-cell-bytes") {
+    const input = document.querySelector<HTMLInputElement>("#cellBytesInput");
+    const bytes = Number(input?.value) || 1024;
+    try {
+      state = await api.action({ action: "set_cell_bytes", bytes });
+      if (state.ok === false) {
+        const message = state.error || "设置格子大小失败，请先清空 HBM 和 UB 中的所有数据块";
+        log(message, true);
+        window.alert(message);
+      } else {
+        log(`格子单位已设为 ${bytes} 字节`);
+      }
+    } catch (error) {
+      log(String(error), true);
+    }
+    render();
+    return;
+  }
+
+  if (command === "create-tile") {
+    const nameInput = document.querySelector<HTMLInputElement>("#tileNameInput");
+    const dtypeInput = document.querySelector<HTMLSelectElement>("#tileDtypeInput");
+    const shapeInput = document.querySelector<HTMLInputElement>("#tileShapeInput");
+    const layoutInput = document.querySelector<HTMLSelectElement>("#tileLayoutInput");
+    if (nameInput) tileFormName = nameInput.value.trim();
+    if (dtypeInput) tileFormDtype = dtypeInput.value;
+    if (shapeInput) tileFormShape = shapeInput.value.trim();
+    if (layoutInput) tileFormLayout = layoutInput.value;
+    tileFormElements = shapeProduct(tileFormShape);
+    if (!tileFormName) { log("请填写数据块名称", true); render(); return; }
+    if (tileFormElements <= 0) { log("shape 不合法", true); render(); return; }
+    const dtypeBytes = tileFormDtype === "float" ? 4 : tileFormDtype === "half" ? 2 : tileFormDtype === "bf16" ? 2 : 1;
+    const bytes = Math.max(1, Math.round(tileFormElements * dtypeBytes));
+    try {
+      state = await api.action({ action: "create_tile", name: tileFormName, dtype: tileFormDtype, bytes, rows: 1, cols: Math.max(1, Math.ceil(bytes / (state?.hbm.cellBytes ?? 1024))), layout: tileFormLayout, shape: tileFormShape });
+      if (state.ok === false) log(state.error || "新建数据块失败", true);
+      else {
+        tool = "place";
+        pendingTile = tileFormName;
+        editingTileName = tileFormName;
+        log(`新建数据块 ${tileFormName}，shape=${tileFormShape}，layout=${tileFormLayout}`);
+      }
+    } catch (error) {
+      log(String(error), true);
+    }
+    render();
+    return;
+  }
+
+  if (command === "update-tile") {
+    if (!editingTileName) return;
+    const dtypeInput = document.querySelector<HTMLSelectElement>("#tileDtypeInput");
+    const shapeInput = document.querySelector<HTMLInputElement>("#tileShapeInput");
+    const layoutInput = document.querySelector<HTMLSelectElement>("#tileLayoutInput");
+    if (dtypeInput) tileFormDtype = dtypeInput.value;
+    if (shapeInput) tileFormShape = shapeInput.value.trim();
+    if (layoutInput) tileFormLayout = layoutInput.value;
+    tileFormElements = shapeProduct(tileFormShape);
+    const dtypeBytes = tileFormDtype === "float" ? 4 : tileFormDtype === "half" ? 2 : tileFormDtype === "bf16" ? 2 : 1;
+    const bytes = Math.max(1, Math.round(tileFormElements * dtypeBytes));
+    try {
+      state = await api.action({ action: "update_tile", name: editingTileName, dtype: tileFormDtype, bytes, layout: tileFormLayout, shape: tileFormShape });
+      if (state.ok === false) log(state.error || "更新数据块失败", true);
+      else log(`已更新数据块 ${editingTileName}`);
+    } catch (error) {
+      log(String(error), true);
+    }
+    render();
     return;
   }
 
@@ -585,6 +769,41 @@ async function handleCell(cell: CellRef): Promise<void> {
 
 app.addEventListener("click", async (event) => {
   const target = event.target as HTMLElement;
+  const deleteButton = target.closest<HTMLElement>("[data-tile-delete]");
+  if (deleteButton) {
+    const name = deleteButton.dataset.tileDelete || "";
+    if (name && confirm(`删除数据块 ${name}？`)) {
+      try {
+        state = await api.action({ action: "delete_tile", name });
+        if (state.ok === false) log(state.error || "删除数据块失败", true);
+        else {
+          log(`已删除数据块 ${name}`);
+          if (pendingTile === name) pendingTile = "";
+          if (editingTileName === name) editingTileName = "";
+        }
+      } catch (error) {
+        log(String(error), true);
+      }
+      render();
+    }
+    return;
+  }
+  const editButton = target.closest<HTMLElement>("[data-tile-edit]");
+  if (editButton) {
+    const name = editButton.dataset.tileEdit || "";
+    const block = state?.dataBlocks.find((item) => item.name === name);
+    if (block) {
+      editingTileName = name;
+      tileFormName = name;
+      tileFormDtype = block.dtype;
+      tileFormLayout = block.layout ?? "ND";
+      tileFormShape = block.shape ?? "1,1,1,1";
+      tileFormElements = shapeProduct(tileFormShape);
+      log(`正在编辑数据块 ${name}`);
+      render();
+    }
+    return;
+  }
   const tileButton = target.closest<HTMLElement>("[data-tile]");
   if (tileButton) {
     tool = "place";
@@ -625,6 +844,15 @@ app.addEventListener("wheel", (event) => {
   swimZoom = Math.min(64, Math.max(0.1, swimZoom));
   render();
 }, { passive: false });
+
+app.addEventListener("scroll", (event) => {
+  const target = event.target as HTMLElement;
+  if (!target.classList.contains("memory-scroll")) return;
+  const gridName = target.dataset.grid as GridName;
+  if (!gridName) return;
+  memoryScroll[gridName] = target.scrollLeft;
+  renderMemoryWindow(gridName);
+}, true);
 
 app.addEventListener("mousedown", (event) => {
   const handle = (event.target as HTMLElement).closest<HTMLElement>("#bottomDrag");

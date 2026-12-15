@@ -1,5 +1,6 @@
 ﻿#include "DesignModel.h"
 #include "HardwareCodeGenerator.h"
+#include <algorithm>
 #include <QJsonArray>
 #include <QSet>
 
@@ -9,8 +10,9 @@ DesignModel::DesignModel() {
 
 void DesignModel::reset() {
     m_dataBlocks.clear();
-    m_hbmTiles = QVector<QVector<QString>>(m_hbmRows, QVector<QString>(m_hbmCols));
-    m_ubTiles = QVector<QVector<QString>>(m_ubRows, QVector<QString>(m_ubCols));
+    m_hbmPlaces.clear();
+    m_ubPlaces.clear();
+    rebuildTilesFromPlacements();
     m_ops.clear();
     m_nextOp = 1;
 }
@@ -30,6 +32,59 @@ QString DesignModel::tileAt(const CellRef& ref) const {
 void DesignModel::setTileAt(const CellRef& ref, const QString& tile) {
     if (ref.grid == "HBM" && ref.row >= 0 && ref.row < m_hbmRows && ref.col >= 0 && ref.col < m_hbmCols) m_hbmTiles[ref.row][ref.col] = tile;
     if (ref.grid == "UB" && ref.row >= 0 && ref.row < m_ubRows && ref.col >= 0 && ref.col < m_ubCols) m_ubTiles[ref.row][ref.col] = tile;
+}
+
+void DesignModel::rebuildTilesFromPlacements() {
+    m_hbmTiles = QVector<QVector<QString>>(m_hbmRows, QVector<QString>(m_hbmCols));
+    m_ubTiles = QVector<QVector<QString>>(m_ubRows, QVector<QString>(m_ubCols));
+    for (const auto& place : m_hbmPlaces) {
+        const int first = std::max<qint64>(0, place.startByte / m_cellBytes);
+        const int last = std::min<qint64>(m_hbmCols - 1, (place.startByte + place.sizeBytes - 1) / m_cellBytes);
+        for (int c = first; c <= last; ++c) {
+            if (c >= 0 && c < m_hbmCols && m_hbmTiles[0][c].isEmpty()) m_hbmTiles[0][c] = place.name;
+        }
+    }
+    for (const auto& place : m_ubPlaces) {
+        const int first = std::max<qint64>(0, place.startByte / m_cellBytes);
+        const int last = std::min<qint64>(m_ubCols - 1, (place.startByte + place.sizeBytes - 1) / m_cellBytes);
+        for (int c = first; c <= last; ++c) {
+            if (c >= 0 && c < m_ubCols && m_ubTiles[0][c].isEmpty()) m_ubTiles[0][c] = place.name;
+        }
+    }
+}
+
+QJsonArray DesignModel::placementsToJson(const QVector<MemoryPlacement>& placements) const {
+    QJsonArray arr;
+    for (const auto& place : placements) {
+        QJsonObject obj;
+        obj["name"] = place.name;
+        obj["startByte"] = static_cast<double>(place.startByte);
+        obj["sizeBytes"] = static_cast<double>(place.sizeBytes);
+        arr.append(obj);
+    }
+    return arr;
+}
+
+QJsonArray DesignModel::segmentsToJson(const QVector<MemoryPlacement>& placements, int cols) const {
+    QJsonArray cells;
+    for (int c = 0; c < cols; ++c) {
+        const qint64 cellStart = static_cast<qint64>(c) * m_cellBytes;
+        const qint64 cellEnd = cellStart + m_cellBytes;
+        QJsonArray segments;
+        for (const auto& place : placements) {
+            const qint64 start = std::max(cellStart, place.startByte);
+            const qint64 end = std::min(cellEnd, place.startByte + place.sizeBytes);
+            if (start < end) {
+                QJsonObject seg;
+                seg["name"] = place.name;
+                seg["offset"] = static_cast<double>(start - cellStart);
+                seg["length"] = static_cast<double>(end - start);
+                segments.append(seg);
+            }
+        }
+        cells.append(segments);
+    }
+    return cells;
 }
 
 CellRef DesignModel::cellFromJson(const QJsonObject& obj) const {
@@ -80,6 +135,8 @@ QJsonObject DesignModel::stateJson() const {
         obj["bytes"] = dataBlock.bytes;
         obj["rows"] = dataBlock.rows;
         obj["cols"] = dataBlock.cols;
+        obj["layout"] = dataBlock.layout;
+        obj["shape"] = dataBlock.shape;
         dataBlocks.append(obj);
     }
     root["dataBlocks"] = dataBlocks;
@@ -88,11 +145,15 @@ QJsonObject DesignModel::stateJson() const {
     hbm["cols"] = m_hbmCols;
     hbm["cellBytes"] = m_cellBytes;
     hbm["tiles"] = tilesToJson(m_hbmTiles);
+    hbm["placements"] = placementsToJson(m_hbmPlaces);
+    hbm["segments"] = segmentsToJson(m_hbmPlaces, m_hbmCols);
     QJsonObject ub;
     ub["rows"] = m_ubRows;
     ub["cols"] = m_ubCols;
     ub["cellBytes"] = m_cellBytes;
     ub["tiles"] = tilesToJson(m_ubTiles);
+    ub["placements"] = placementsToJson(m_ubPlaces);
+    ub["segments"] = segmentsToJson(m_ubPlaces, m_ubCols);
     root["hbm"] = hbm;
     root["ub"] = ub;
     QJsonArray ops;
@@ -120,9 +181,12 @@ QJsonObject DesignModel::exportJson() const {
 bool DesignModel::importJson(const QJsonObject& obj, QString* error) {
     const auto hbm = obj.value("hbm").toObject();
     const auto ub = obj.value("ub").toObject();
-    if (hbm.value("rows").toInt() != m_hbmRows || hbm.value("cols").toInt() != m_hbmCols ||
-        ub.value("rows").toInt() != m_ubRows || ub.value("cols").toInt() != m_ubCols) {
-        if (error) *error = "this version only supports HBM 4x4 and UB 4x2";
+    m_hbmRows = hbm.value("rows").toInt(1);
+    m_hbmCols = hbm.value("cols").toInt(512);
+    m_ubRows = ub.value("rows").toInt(1);
+    m_ubCols = ub.value("cols").toInt(192);
+    if (m_hbmRows <= 0 || m_hbmCols <= 0 || m_ubRows <= 0 || m_ubCols <= 0) {
+        if (error) *error = "invalid grid dimensions";
         return false;
     }
     QVector<QVector<QString>> hbmTiles(m_hbmRows, QVector<QString>(m_hbmCols));
@@ -155,6 +219,8 @@ bool DesignModel::importJson(const QJsonObject& obj, QString* error) {
         dataBlock.bytes = dataObj.value("bytes").toInt(1024);
         dataBlock.rows = dataObj.value("rows").toInt(16);
         dataBlock.cols = dataObj.value("cols").toInt(16);
+        dataBlock.layout = dataObj.value("layout").toString("ND");
+        dataBlock.shape = dataObj.value("shape").toString("1,1,1,1");
         if (!dataBlock.name.isEmpty()) m_dataBlocks.append(dataBlock);
     }
     if (m_dataBlocks.isEmpty()) {
@@ -163,10 +229,40 @@ bool DesignModel::importJson(const QJsonObject& obj, QString* error) {
         for (const auto& row : ubTiles) for (const auto& name : row) if (!name.isEmpty()) names.insert(name);
         for (const auto& name : names) m_dataBlocks.append(DataBlock{name, "float", 1024, 16, 16});
     }
+    m_hbmPlaces.clear();
+    m_ubPlaces.clear();
+    const auto hbmPlacements = hbm.value("placements").toArray();
+    const auto ubPlacements = ub.value("placements").toArray();
+    if (!hbmPlacements.isEmpty() || !ubPlacements.isEmpty()) {
+        for (const auto& value : hbmPlacements) {
+            const auto obj = value.toObject();
+            m_hbmPlaces.append(MemoryPlacement{obj.value("name").toString(), static_cast<qint64>(obj.value("startByte").toDouble()), static_cast<qint64>(obj.value("sizeBytes").toDouble())});
+        }
+        for (const auto& value : ubPlacements) {
+            const auto obj = value.toObject();
+            m_ubPlaces.append(MemoryPlacement{obj.value("name").toString(), static_cast<qint64>(obj.value("startByte").toDouble()), static_cast<qint64>(obj.value("sizeBytes").toDouble())});
+        }
+    } else {
+        auto derivePlacements = [&](const QVector<QVector<QString>>& tiles, QVector<MemoryPlacement>& places) {
+            for (int r = 0; r < tiles.size(); ++r) {
+                for (int c = 0; c < tiles[r].size(); ++c) {
+                    const QString name = tiles[r][c];
+                    if (name.isEmpty()) continue;
+                    qint64 start = static_cast<qint64>(c) * m_cellBytes;
+                    while (c + 1 < tiles[r].size() && tiles[r][c + 1] == name) ++c;
+                    qint64 end = static_cast<qint64>(c + 1) * m_cellBytes;
+                    places.append(MemoryPlacement{name, start, end - start});
+                }
+            }
+        };
+        derivePlacements(hbmTiles, m_hbmPlaces);
+        derivePlacements(ubTiles, m_ubPlaces);
+    }
     m_hbmTiles = hbmTiles;
     m_ubTiles = ubTiles;
     m_ops = ops;
     m_nextOp = m_ops.size() + 1;
+    rebuildTilesFromPlacements();
     return true;
 }
 
@@ -264,6 +360,8 @@ bool DesignModel::applyAction(const QJsonObject& action, QString* error) {
         dataBlock.bytes = action.value("bytes").toInt(1024);
         dataBlock.rows = action.value("rows").toInt(16);
         dataBlock.cols = action.value("cols").toInt(16);
+        dataBlock.layout = action.value("layout").toString("ND");
+        dataBlock.shape = action.value("shape").toString("1,1,1,1");
         m_dataBlocks.append(dataBlock);
         return true;
     }
@@ -272,14 +370,30 @@ bool DesignModel::applyAction(const QJsonObject& action, QString* error) {
         const QString name = action.value("name").toString().trimmed();
         if (!inBounds(ref)) { if (error) *error = "cell out of bounds"; return false; }
         if (name.isEmpty()) { if (error) *error = "data block name is empty"; return false; }
-        if (!hasDataBlock(name)) m_dataBlocks.append(DataBlock{name, "float", 1024, 16, 16});
-        setTileAt(ref, name);
+        if (!hasDataBlock(name)) m_dataBlocks.append(DataBlock{name, "float", 1024, 16, 16, "ND"});
+        const int blockBytes = [&]() {
+            for (const auto& block : m_dataBlocks) if (block.name == name) return block.bytes;
+            return m_cellBytes;
+        }();
+        auto& places = ref.grid == "HBM" ? m_hbmPlaces : m_ubPlaces;
+        int& cols = ref.grid == "HBM" ? m_hbmCols : m_ubCols;
+        const qint64 startByte = static_cast<qint64>(ref.col) * m_cellBytes;
+        for (int i = 0; i < places.size(); ++i) if (places[i].name == name) places.removeAt(i--);
+        const qint64 endByte = startByte + blockBytes;
+        const int neededCols = static_cast<int>((endByte + m_cellBytes - 1) / m_cellBytes);
+        if (neededCols > cols) cols = neededCols;
+        places.append(MemoryPlacement{name, startByte, static_cast<qint64>(blockBytes)});
+        rebuildTilesFromPlacements();
         return true;
     }
     if (type == "clear_cell") {
         const CellRef ref{action.value("grid").toString(), action.value("row").toInt(-1), action.value("col").toInt(-1)};
         if (!inBounds(ref)) { if (error) *error = "cell out of bounds"; return false; }
-        setTileAt(ref, QString());
+        const QString name = tileAt(ref);
+        if (name.isEmpty()) return true;
+        auto& places = ref.grid == "HBM" ? m_hbmPlaces : m_ubPlaces;
+        for (int i = 0; i < places.size(); ++i) if (places[i].name == name) places.removeAt(i--);
+        rebuildTilesFromPlacements();
         return true;
     }
     if (type == "transfer") {
@@ -292,6 +406,64 @@ bool DesignModel::applyAction(const QJsonObject& action, QString* error) {
         for (const auto& value : action.value("inputs").toArray()) inputs.append(cellFromJson(value.toObject()));
         const CellRef dst = cellFromJson(action.value("dst").toObject());
         return addCompute(action.value("op").toString(), inputs, dst, action.value("scalar").toDouble(1.0), error);
+    }
+    if (type == "update_tile") {
+        const QString name = action.value("name").toString().trimmed();
+        if (name.isEmpty()) { if (error) *error = "data block name is empty"; return false; }
+        bool found = false;
+        for (auto& block : m_dataBlocks) {
+            if (block.name == name) {
+                block.dtype = action.value("dtype").toString(block.dtype);
+                block.bytes = action.value("bytes").toInt(block.bytes);
+                block.layout = action.value("layout").toString(block.layout);
+                block.shape = action.value("shape").toString(block.shape);
+                found = true;
+            }
+        }
+        if (!found) { if (error) *error = "data block not found"; return false; }
+        for (int i = 0; i < m_hbmPlaces.size(); ++i) if (m_hbmPlaces[i].name == name) m_hbmPlaces.removeAt(i--);
+        for (int i = 0; i < m_ubPlaces.size(); ++i) if (m_ubPlaces[i].name == name) m_ubPlaces.removeAt(i--);
+        rebuildTilesFromPlacements();
+        return true;
+    }
+    if (type == "delete_tile") {
+        const QString name = action.value("name").toString().trimmed();
+        if (name.isEmpty()) { if (error) *error = "data block name is empty"; return false; }
+        for (int i = 0; i < m_dataBlocks.size(); ++i) if (m_dataBlocks[i].name == name) { m_dataBlocks.removeAt(i); break; }
+        for (int i = 0; i < m_hbmPlaces.size(); ++i) if (m_hbmPlaces[i].name == name) m_hbmPlaces.removeAt(i--);
+        for (int i = 0; i < m_ubPlaces.size(); ++i) if (m_ubPlaces[i].name == name) m_ubPlaces.removeAt(i--);
+        rebuildTilesFromPlacements();
+        return true;
+    }
+    if (type == "resize_grid") {
+        const QString grid = action.value("grid").toString();
+        const int cols = action.value("cols").toInt(-1);
+        if ((grid != "HBM" && grid != "UB") || cols <= 0 || cols > 16384) { if (error) *error = "invalid grid or cols"; return false; }
+        int& currentCols = grid == "HBM" ? m_hbmCols : m_ubCols;
+        const auto& places = grid == "HBM" ? m_hbmPlaces : m_ubPlaces;
+        int neededCols = cols;
+        for (const auto& place : places) {
+            const int endCol = static_cast<int>((place.startByte + place.sizeBytes + m_cellBytes - 1) / m_cellBytes);
+            neededCols = std::max(neededCols, endCol);
+        }
+        currentCols = neededCols;
+        rebuildTilesFromPlacements();
+        return true;
+    }
+    if (type == "set_cell_bytes") {
+        const int bytes = action.value("bytes").toInt(1024);
+        if (bytes < 32 || bytes > 1024 * 1024) { if (error) *error = "cell bytes must be between 32 and 1048576"; return false; }
+        m_cellBytes = bytes;
+        for (auto& place : m_hbmPlaces) {
+            const int endCol = static_cast<int>((place.startByte + place.sizeBytes + m_cellBytes - 1) / m_cellBytes);
+            m_hbmCols = std::max(m_hbmCols, endCol);
+        }
+        for (auto& place : m_ubPlaces) {
+            const int endCol = static_cast<int>((place.startByte + place.sizeBytes + m_cellBytes - 1) / m_cellBytes);
+            m_ubCols = std::max(m_ubCols, endCol);
+        }
+        rebuildTilesFromPlacements();
+        return true;
     }
     if (type == "clear_ops") {
         m_ops.clear();

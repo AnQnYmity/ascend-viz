@@ -37,15 +37,20 @@ private:
     bool addCompute(const QString& op, const QVector<CellRef>& inputs, const CellRef& dst, double scalar, QString* error);
     QString nextResultName(const QString& prefix) const;
     bool hasDataBlock(const QString& name) const;
+    void rebuildTilesFromPlacements();
+    QJsonArray placementsToJson(const QVector<MemoryPlacement>& placements) const;
+    QJsonArray segmentsToJson(const QVector<MemoryPlacement>& placements, int cols) const;
 
-    int m_hbmRows = 4;
-    int m_hbmCols = 4;
-    int m_ubRows = 4;
-    int m_ubCols = 2;
+    int m_hbmRows = 1;
+    int m_hbmCols = 4096;
+    int m_ubRows = 1;
+    int m_ubCols = 1024;
     int m_cellBytes = 1024;
     int m_nextOp = 1;
     QVector<DataBlock> m_dataBlocks;
     QVector<QVector<QString>> m_hbmTiles;
     QVector<QVector<QString>> m_ubTiles;
+    QVector<MemoryPlacement> m_hbmPlaces;
+    QVector<MemoryPlacement> m_ubPlaces;
     QVector<HardwareOp> m_ops;
 };
