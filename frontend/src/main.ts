@@ -31,7 +31,11 @@ let designPath = "C:\\Users\\aQy\\Desktop\\hardware-studio.json";
 let tileFormName = "A";
 let tileFormDtype = "float";
 let tileFormElements = 1048576;
-let tileFormShape = "1,1,1,1";
+let tileFormN = 1;
+let tileFormC = 1;
+let tileFormH = 1;
+let tileFormW = 1;
+function tileShapeString(): string { return `${tileFormN},${tileFormC},${tileFormH},${tileFormW}`; }
 let tileFormLayout = "ND";
 let editingTileName = "";
 
@@ -97,12 +101,50 @@ function blockLabelAt(grid: GridState, row: number, col: number, tile: string): 
   const cellIndex = Math.max(0, col - startCol);
   const dtypeBytes = block.dtype === "float" ? 4 : block.dtype === "half" ? 2 : block.dtype === "bf16" ? 2 : 1;
   const elemIndex = Math.floor((cellIndex * grid.cellBytes) / dtypeBytes);
-  const coords: number[] = [];
+  const coords: number[] = new Array(shape.length).fill(0);
+  const layout = (block.layout ?? "ND").toUpperCase();
   let rem = elemIndex;
-  for (let i = shape.length - 1; i >= 0; --i) {
-    const dim = Math.max(1, shape[i]);
-    coords[i] = rem % dim;
-    rem = Math.floor(rem / dim);
+  if (shape.length === 4 && layout === "NHWC") {
+    const order = [0, 2, 3, 1];
+    for (let k = order.length - 1; k >= 0; --k) {
+      const dimIndex = order[k];
+      const dim = Math.max(1, shape[dimIndex]);
+      coords[dimIndex] = rem % dim;
+      rem = Math.floor(rem / dim);
+    }
+  } else if (shape.length === 4 && layout === "5HD") {
+    const [N, C, H, W] = shape;
+    const c0Size = 16;
+    const c1Count = Math.max(1, Math.ceil(C / c0Size));
+    const c0 = rem % c0Size; rem = Math.floor(rem / c0Size);
+    const w = rem % W; rem = Math.floor(rem / W);
+    const h = rem % H; rem = Math.floor(rem / H);
+    const c1 = rem % c1Count; rem = Math.floor(rem / c1Count);
+    const n = rem % N;
+    coords[0] = n;
+    coords[1] = Math.min(C - 1, c1 * c0Size + c0);
+    coords[2] = h;
+    coords[3] = w;
+  } else if (shape.length === 4 && layout === "FRACTAL_Z") {
+    const [N, C, H, W] = shape;
+    const hBlocks = Math.max(1, Math.ceil(H / 16));
+    const wBlocks = Math.max(1, Math.ceil(W / 16));
+    const h0 = rem % 16; rem = Math.floor(rem / 16);
+    const w0 = rem % 16; rem = Math.floor(rem / 16);
+    const w1 = rem % wBlocks; rem = Math.floor(rem / wBlocks);
+    const h1 = rem % hBlocks; rem = Math.floor(rem / hBlocks);
+    const c = rem % C; rem = Math.floor(rem / C);
+    const n = rem % N;
+    coords[0] = n;
+    coords[1] = c;
+    coords[2] = Math.min(H - 1, h1 * 16 + h0);
+    coords[3] = Math.min(W - 1, w1 * 16 + w0);
+  } else {
+    for (let i = shape.length - 1; i >= 0; --i) {
+      const dim = Math.max(1, shape[i]);
+      coords[i] = rem % dim;
+      rem = Math.floor(rem / dim);
+    }
   }
   return `${esc(tile)}[${coords.map((n) => n + 1).join(",")}]`;
 }
@@ -358,7 +400,12 @@ function render(): void {
         <div class="tile-form">
           <input id="tileNameInput" class="tile-input" value="${esc(tileFormName)}" placeholder="名称" />
           <select id="tileDtypeInput">${["float","half","bf16","int8"].map((d) => `<option value="${d}" ${tileFormDtype === d ? "selected" : ""}>${d}</option>`).join("")}</select>
-          <input id="tileShapeInput" class="tile-input" value="${esc(tileFormShape)}" placeholder="shape，如 1,1,1,1" />
+          <div class="shape-grid">
+            <label>N<input id="tileNInput" type="number" min="1" value="${tileFormN}" /></label>
+            <label>C<input id="tileCInput" type="number" min="1" value="${tileFormC}" /></label>
+            <label>H<input id="tileHInput" type="number" min="1" value="${tileFormH}" /></label>
+            <label>W<input id="tileWInput" type="number" min="1" value="${tileFormW}" /></label>
+          </div>
           <select id="tileLayoutInput">${["ND","NHWC","NCHW","5HD","FRACTAL_Z"].map((l) => `<option value="${l}" ${tileFormLayout === l ? "selected" : ""}>${l}</option>`).join("")}</select>
           <div class="tile-form-actions">
             <button data-command="create-tile">新建数据块</button>
@@ -590,25 +637,32 @@ async function handleCommand(command: string): Promise<void> {
   if (command === "create-tile") {
     const nameInput = document.querySelector<HTMLInputElement>("#tileNameInput");
     const dtypeInput = document.querySelector<HTMLSelectElement>("#tileDtypeInput");
-    const shapeInput = document.querySelector<HTMLInputElement>("#tileShapeInput");
+    const nInput = document.querySelector<HTMLInputElement>("#tileNInput");
+    const cInput = document.querySelector<HTMLInputElement>("#tileCInput");
+    const hInput = document.querySelector<HTMLInputElement>("#tileHInput");
+    const wInput = document.querySelector<HTMLInputElement>("#tileWInput");
     const layoutInput = document.querySelector<HTMLSelectElement>("#tileLayoutInput");
     if (nameInput) tileFormName = nameInput.value.trim();
     if (dtypeInput) tileFormDtype = dtypeInput.value;
-    if (shapeInput) tileFormShape = shapeInput.value.trim();
+    if (nInput) tileFormN = Math.max(1, Number(nInput.value) || 1);
+    if (cInput) tileFormC = Math.max(1, Number(cInput.value) || 1);
+    if (hInput) tileFormH = Math.max(1, Number(hInput.value) || 1);
+    if (wInput) tileFormW = Math.max(1, Number(wInput.value) || 1);
     if (layoutInput) tileFormLayout = layoutInput.value;
-    tileFormElements = shapeProduct(tileFormShape);
+    const tileShape = tileShapeString();
+    tileFormElements = shapeProduct(tileShape);
     if (!tileFormName) { log("请填写数据块名称", true); render(); return; }
     if (tileFormElements <= 0) { log("shape 不合法", true); render(); return; }
     const dtypeBytes = tileFormDtype === "float" ? 4 : tileFormDtype === "half" ? 2 : tileFormDtype === "bf16" ? 2 : 1;
     const bytes = Math.max(1, Math.round(tileFormElements * dtypeBytes));
     try {
-      state = await api.action({ action: "create_tile", name: tileFormName, dtype: tileFormDtype, bytes, rows: 1, cols: Math.max(1, Math.ceil(bytes / (state?.hbm.cellBytes ?? 1024))), layout: tileFormLayout, shape: tileFormShape });
+      state = await api.action({ action: "create_tile", name: tileFormName, dtype: tileFormDtype, bytes, rows: 1, cols: Math.max(1, Math.ceil(bytes / (state?.hbm.cellBytes ?? 1024))), layout: tileFormLayout, shape: tileShape });
       if (state.ok === false) log(state.error || "新建数据块失败", true);
       else {
         tool = "place";
         pendingTile = tileFormName;
         editingTileName = tileFormName;
-        log(`新建数据块 ${tileFormName}，shape=${tileFormShape}，layout=${tileFormLayout}`);
+        log(`新建数据块 ${tileFormName}，shape=${tileShape}，layout=${tileFormLayout}`);
       }
     } catch (error) {
       log(String(error), true);
@@ -620,16 +674,23 @@ async function handleCommand(command: string): Promise<void> {
   if (command === "update-tile") {
     if (!editingTileName) return;
     const dtypeInput = document.querySelector<HTMLSelectElement>("#tileDtypeInput");
-    const shapeInput = document.querySelector<HTMLInputElement>("#tileShapeInput");
+    const nInput = document.querySelector<HTMLInputElement>("#tileNInput");
+    const cInput = document.querySelector<HTMLInputElement>("#tileCInput");
+    const hInput = document.querySelector<HTMLInputElement>("#tileHInput");
+    const wInput = document.querySelector<HTMLInputElement>("#tileWInput");
     const layoutInput = document.querySelector<HTMLSelectElement>("#tileLayoutInput");
     if (dtypeInput) tileFormDtype = dtypeInput.value;
-    if (shapeInput) tileFormShape = shapeInput.value.trim();
+    if (nInput) tileFormN = Math.max(1, Number(nInput.value) || 1);
+    if (cInput) tileFormC = Math.max(1, Number(cInput.value) || 1);
+    if (hInput) tileFormH = Math.max(1, Number(hInput.value) || 1);
+    if (wInput) tileFormW = Math.max(1, Number(wInput.value) || 1);
     if (layoutInput) tileFormLayout = layoutInput.value;
-    tileFormElements = shapeProduct(tileFormShape);
+    const tileShape = tileShapeString();
+    tileFormElements = shapeProduct(tileShape);
     const dtypeBytes = tileFormDtype === "float" ? 4 : tileFormDtype === "half" ? 2 : tileFormDtype === "bf16" ? 2 : 1;
     const bytes = Math.max(1, Math.round(tileFormElements * dtypeBytes));
     try {
-      state = await api.action({ action: "update_tile", name: editingTileName, dtype: tileFormDtype, bytes, layout: tileFormLayout, shape: tileFormShape });
+      state = await api.action({ action: "update_tile", name: editingTileName, dtype: tileFormDtype, bytes, layout: tileFormLayout, shape: tileShape });
       if (state.ok === false) log(state.error || "更新数据块失败", true);
       else log(`已更新数据块 ${editingTileName}`);
     } catch (error) {
@@ -797,8 +858,12 @@ app.addEventListener("click", async (event) => {
       tileFormName = name;
       tileFormDtype = block.dtype;
       tileFormLayout = block.layout ?? "ND";
-      tileFormShape = block.shape ?? "1,1,1,1";
-      tileFormElements = shapeProduct(tileFormShape);
+      const dims = (block.shape ?? "1,1,1,1").split(",").map((v) => Math.max(1, Number(v) || 1));
+      tileFormN = dims[0] ?? 1;
+      tileFormC = dims[1] ?? 1;
+      tileFormH = dims[2] ?? 1;
+      tileFormW = dims[3] ?? 1;
+      tileFormElements = shapeProduct(tileShapeString());
       log(`正在编辑数据块 ${name}`);
       render();
     }

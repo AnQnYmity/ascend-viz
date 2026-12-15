@@ -267,3 +267,8 @@ input[type="number"]:disabled { opacity: .45; }
 .cell-seg { display: flex; align-items: center; justify-content: center; overflow: hidden; border-right: 1px solid #18283a; font-size: 8px; color: #f2fbff; padding: 0 1px; }
 .cell-seg:last-child { border-right: 0; }
 .empty-seg { background: #0b121b; }
+
+
+.shape-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.shape-grid label { display: flex; align-items: center; gap: 3px; color: var(--muted); font-size: 10px; }
+.shape-grid input { width: 100%; height: 24px; padding: 2px 4px; border: 1px solid var(--line); border-radius: 4px; background: #0b121c; color: var(--text); font-size: 11px; }
